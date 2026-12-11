@@ -1,0 +1,417 @@
+package online.gmblh.sosdl
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.textfield.TextInputEditText
+import com.yausername.aria2c.Aria2c
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : AppCompatActivity() {
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mesinSiap = AtomicBoolean(false)
+    private val sedangDownload = AtomicBoolean(false)
+    private var processId: String? = null
+
+    private lateinit var inputLink: TextInputEditText
+    private lateinit var grupFormat: ChipGroup
+    private lateinit var btnDownload: MaterialButton
+    private lateinit var btnBatal: MaterialButton
+    private lateinit var btnUpdate: MaterialButton
+    private lateinit var progress: LinearProgressIndicator
+    private lateinit var txtStatus: TextView
+    private lateinit var txtVersi: TextView
+    private lateinit var daftarHasil: LinearLayout
+
+    private val folderHasil: File
+        get() = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "SOSDL"
+        )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        inputLink = findViewById(R.id.inputLink)
+        grupFormat = findViewById(R.id.grupFormat)
+        btnDownload = findViewById(R.id.btnDownload)
+        btnBatal = findViewById(R.id.btnBatal)
+        btnUpdate = findViewById(R.id.btnUpdate)
+        progress = findViewById(R.id.progress)
+        txtStatus = findViewById(R.id.txtStatus)
+        txtVersi = findViewById(R.id.txtVersi)
+        daftarHasil = findViewById(R.id.daftarHasil)
+
+        btnDownload.isEnabled = false
+        btnUpdate.isEnabled = false
+
+        findViewById<MaterialButton>(R.id.btnTempel).setOnClickListener { tempelDariClipboard() }
+        findViewById<MaterialButton>(R.id.btnBersihkan).setOnClickListener {
+            inputLink.setText("")
+        }
+        btnDownload.setOnClickListener { mulaiDownload() }
+        btnBatal.setOnClickListener { batalkanDownload() }
+        btnUpdate.setOnClickListener { updateYtDlp() }
+
+        terimaLinkDariIntent(intent)
+        mintaIzinPenyimpananLama()
+        siapkanMesin()
+        tampilkanHasil()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        terimaLinkDariIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tampilkanHasil()
+    }
+
+    private fun terimaLinkDariIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val teks = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+            val link = ekstrakLink(teks)
+            if (link != null) {
+                inputLink.setText(link)
+                toast("Link diterima, tinggal pilih kualitas lalu Download")
+            }
+        }
+    }
+
+    private fun ekstrakLink(teks: String): String? {
+        val cocok = Regex("""https?://[^\s]+""").find(teks) ?: return null
+        return cocok.value.trimEnd('.', ',', ')', ']')
+    }
+
+    private fun tempelDariClipboard() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip: ClipData? = clipboard.primaryClip
+        val teks = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (teks.isNullOrBlank()) {
+            toast("Clipboard kosong")
+            return
+        }
+        inputLink.setText(ekstrakLink(teks) ?: teks.trim())
+    }
+
+    private fun mintaIzinPenyimpananLama() {
+        if (Build.VERSION.SDK_INT <= 29 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                1001
+            )
+        }
+    }
+
+    private fun siapkanMesin() {
+        executor.execute {
+            try {
+                YoutubeDL.init(applicationContext)
+                FFmpeg.init(applicationContext)
+                try {
+                    Aria2c.init(applicationContext)
+                } catch (_: Exception) {
+                    // aria2c opsional; download tetap jalan tanpa dia
+                }
+                mesinSiap.set(true)
+                runOnUiThread {
+                    btnDownload.isEnabled = true
+                    btnUpdate.isEnabled = true
+                    txtStatus.text = "Siap. Tempel link, pilih kualitas, lalu Download."
+                    tampilkanVersi()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    txtStatus.text = "Mesin yt-dlp gagal disiapkan: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun tampilkanVersi() {
+        val versi = try {
+            YoutubeDL.version(applicationContext)
+        } catch (_: Exception) {
+            null
+        }
+        txtVersi.text = if (versi.isNullOrBlank()) {
+            "yt-dlp bawaan aplikasi"
+        } else {
+            "Versi yt-dlp: $versi"
+        }
+    }
+
+    private fun mulaiDownload() {
+        if (!mesinSiap.get()) {
+            toast("Mesin yt-dlp masih disiapkan, tunggu sebentar")
+            return
+        }
+        if (sedangDownload.get()) {
+            toast("Download sebelumnya masih jalan")
+            return
+        }
+        val link = ekstrakLink(inputLink.text?.toString() ?: "")
+        if (link == null) {
+            toast("Link-nya belum valid, tempel link video dulu ya")
+            return
+        }
+
+        val folder = folderHasil
+        if (!folder.exists()) folder.mkdirs()
+
+        val request = YoutubeDLRequest(link)
+        request.addOption("--no-mtime")
+        request.addOption("--windows-filenames")
+        request.addOption("--no-playlist")
+        request.addOption("-o", File(folder, "%(title).150s.%(ext)s").absolutePath)
+
+        when (grupFormat.checkedChipId) {
+            R.id.chip1080 -> {
+                request.addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]/b")
+                request.addOption("--merge-output-format", "mp4")
+            }
+            R.id.chip720 -> {
+                request.addOption("-f", "bv*[height<=720]+ba/b[height<=720]/b")
+                request.addOption("--merge-output-format", "mp4")
+            }
+            R.id.chip480 -> {
+                request.addOption("-f", "bv*[height<=480]+ba/b[height<=480]/b")
+                request.addOption("--merge-output-format", "mp4")
+            }
+            R.id.chipMp3 -> {
+                request.addOption("-f", "ba/b")
+                request.addOption("-x")
+                request.addOption("--audio-format", "mp3")
+                request.addOption("--audio-quality", "0")
+            }
+            R.id.chipM4a -> {
+                request.addOption("-f", "ba[ext=m4a]/ba/b")
+                request.addOption("-x")
+                request.addOption("--audio-format", "m4a")
+            }
+            else -> {
+                request.addOption("-f", "bv*+ba/b")
+                request.addOption("--merge-output-format", "mp4")
+            }
+        }
+
+        val id = "sosdl-" + System.currentTimeMillis()
+        processId = id
+        sedangDownload.set(true)
+        setUiDownload(true)
+        txtStatus.text = "Menghubungi situs dan menyiapkan download…"
+
+        executor.execute {
+            try {
+                YoutubeDL.execute(request, id) { persen, etaDetik, baris ->
+                    runOnUiThread {
+                        if (persen >= 0f) {
+                            progress.isIndeterminate = false
+                            progress.progress = persen.toInt().coerceIn(0, 100)
+                        }
+                        txtStatus.text = formatProgres(persen, etaDetik, baris)
+                    }
+                }
+                runOnUiThread {
+                    txtStatus.text = "Selesai. File ada di folder Download/SOSDL."
+                    toast("Download selesai")
+                    pindaiGaleri()
+                    tampilkanHasil()
+                }
+            } catch (e: YoutubeDL.CanceledException) {
+                runOnUiThread { txtStatus.text = "Download dibatalkan." }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    txtStatus.text =
+                        "Gagal: ${pesanGalatSingkat(e)}\nCoba tombol Update yt-dlp, lalu ulangi. " +
+                            "Video yang butuh login/cookies memang tidak bisa diunduh aplikasi ini."
+                }
+            } finally {
+                sedangDownload.set(false)
+                processId = null
+                runOnUiThread { setUiDownload(false) }
+            }
+        }
+    }
+
+    private fun formatProgres(persen: Float, etaDetik: Long, baris: String): String {
+        val kecepatan = Regex("""at\s+([0-9.]+\s*[KMG]iB/s)""").find(baris)?.groupValues?.get(1)
+        val bagian = mutableListOf<String>()
+        if (persen >= 0f) bagian += "%.1f%%".format(persen)
+        if (!kecepatan.isNullOrBlank()) bagian += kecepatan
+        if (etaDetik > 0) bagian += "sisa ±${formatDurasi(etaDetik)}"
+        return if (bagian.isEmpty()) "Mengunduh…" else "Mengunduh… " + bagian.joinToString(" · ")
+    }
+
+    private fun formatDurasi(detik: Long): String {
+        val m = detik / 60
+        val s = detik % 60
+        return if (m > 0) "${m}m ${s}d" else "${s}d"
+    }
+
+    private fun pesanGalatSingkat(e: Exception): String {
+        val pesan = e.message ?: e.javaClass.simpleName
+        val barisError = pesan.lineSequence()
+            .firstOrNull { it.contains("ERROR", ignoreCase = true) }
+        return (barisError ?: pesan).take(300)
+    }
+
+    private fun batalkanDownload() {
+        val id = processId ?: return
+        txtStatus.text = "Membatalkan…"
+        Thread { YoutubeDL.destroyProcessById(id) }.start()
+    }
+
+    private fun setUiDownload(jalan: Boolean) {
+        btnDownload.isEnabled = !jalan && mesinSiap.get()
+        btnUpdate.isEnabled = !jalan && mesinSiap.get()
+        btnBatal.visibility = if (jalan) View.VISIBLE else View.GONE
+        progress.visibility = if (jalan) View.VISIBLE else View.GONE
+        if (jalan) {
+            progress.isIndeterminate = true
+            progress.progress = 0
+        }
+    }
+
+    private fun updateYtDlp() {
+        if (sedangDownload.get()) {
+            toast("Tunggu download selesai dulu ya")
+            return
+        }
+        btnUpdate.isEnabled = false
+        txtStatus.text = "Memeriksa update yt-dlp…"
+        executor.execute {
+            try {
+                val status = YoutubeDL.updateYoutubeDL(
+                    applicationContext,
+                    YoutubeDL.UpdateChannel.STABLE
+                )
+                runOnUiThread {
+                    txtStatus.text = when (status) {
+                        YoutubeDL.UpdateStatus.DONE -> "yt-dlp berhasil diperbarui ke versi terbaru."
+                        YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp sudah versi terbaru."
+                        else -> "Update selesai."
+                    }
+                    tampilkanVersi()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    txtStatus.text = "Update gagal: ${pesanGalatSingkat(e)}"
+                }
+            } finally {
+                runOnUiThread { btnUpdate.isEnabled = mesinSiap.get() }
+            }
+        }
+    }
+
+    private fun pindaiGaleri() {
+        val berkas = folderHasil.listFiles()?.map { it.absolutePath }?.toTypedArray() ?: return
+        if (berkas.isNotEmpty()) {
+            MediaScannerConnection.scanFile(this, berkas, null, null)
+        }
+    }
+
+    private fun tampilkanHasil() {
+        if (!::daftarHasil.isInitialized) return
+        daftarHasil.removeAllViews()
+        val berkas = folderHasil.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".part") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.take(30)
+            .orEmpty()
+
+        if (berkas.isEmpty()) {
+            daftarHasil.addView(TextView(this).apply {
+                text = "Belum ada hasil download."
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+                textSize = 13f
+            })
+            return
+        }
+
+        for (file in berkas) {
+            val baris = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 10, 0, 10)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { bukaFile(file) }
+            }
+            baris.addView(TextView(this).apply {
+                text = file.name
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+                textSize = 14f
+                maxLines = 2
+            })
+            baris.addView(TextView(this).apply {
+                text = formatUkuran(file.length())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+                textSize = 12f
+            })
+            daftarHasil.addView(baris)
+        }
+    }
+
+    private fun formatUkuran(bytes: Long): String {
+        val mb = bytes / 1024.0 / 1024.0
+        return if (mb >= 1) "%.1f MB".format(mb) else "%.0f KB".format(bytes / 1024.0)
+    }
+
+    private fun bukaFile(file: File) {
+        try {
+            val uri: Uri = FileProvider.getUriForFile(
+                this,
+                "online.gmblh.sosdl.fileprovider",
+                file
+            )
+            val tipe = when (file.extension.lowercase()) {
+                "mp3", "m4a", "aac", "ogg", "opus", "wav" -> "audio/*"
+                else -> "video/*"
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, tipe)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("Tidak ada aplikasi untuk membuka file ini")
+        }
+    }
+
+    private fun toast(pesan: String) {
+        Toast.makeText(this, pesan, Toast.LENGTH_SHORT).show()
+    }
+}
