@@ -11,10 +11,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -43,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDownload: MaterialButton
     private lateinit var btnBatal: MaterialButton
     private lateinit var btnUpdate: MaterialButton
+    private lateinit var btnIzin: MaterialButton
     private lateinit var progress: LinearProgressIndicator
     private lateinit var txtStatus: TextView
     private lateinit var txtVersi: TextView
@@ -63,6 +66,7 @@ class MainActivity : AppCompatActivity() {
         btnDownload = findViewById(R.id.btnDownload)
         btnBatal = findViewById(R.id.btnBatal)
         btnUpdate = findViewById(R.id.btnUpdate)
+        btnIzin = findViewById(R.id.btnIzin)
         progress = findViewById(R.id.progress)
         txtStatus = findViewById(R.id.txtStatus)
         txtVersi = findViewById(R.id.txtVersi)
@@ -78,9 +82,11 @@ class MainActivity : AppCompatActivity() {
         btnDownload.setOnClickListener { mulaiDownload() }
         btnBatal.setOnClickListener { batalkanDownload() }
         btnUpdate.setOnClickListener { updateYtDlp() }
+        btnIzin.setOnClickListener { mintaIzinPenyimpanan() }
 
         terimaLinkDariIntent(intent)
-        mintaIzinPenyimpananLama()
+        perbaruiTombolIzin()
+        mintaIzinPertamaKali()
         siapkanMesin()
         tampilkanHasil()
     }
@@ -93,6 +99,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        perbaruiTombolIzin()
         tampilkanHasil()
     }
 
@@ -123,16 +130,97 @@ class MainActivity : AppCompatActivity() {
         inputLink.setText(ekstrakLink(teks) ?: teks.trim())
     }
 
-    private fun mintaIzinPenyimpananLama() {
-        if (Build.VERSION.SDK_INT <= 29 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
+    /** Android 11+ : izin akses semua file. Android 10 ke bawah: izin tulis biasa. */
+    private fun izinPenyimpananSiap(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun perbaruiTombolIzin() {
+        if (::btnIzin.isInitialized) {
+            btnIzin.visibility = if (izinPenyimpananSiap()) View.GONE else View.VISIBLE
+        }
+    }
+
+    /** Minta izin otomatis sekali saja saat pertama dibuka; sesudahnya lewat tombol. */
+    private fun mintaIzinPertamaKali() {
+        if (izinPenyimpananSiap()) return
+        val prefs = getSharedPreferences("sosdl", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("sudahMintaIzin", false)) return
+        prefs.edit().putBoolean("sudahMintaIzin", true).apply()
+        mintaIzinPenyimpanan()
+    }
+
+    private fun mintaIzinPenyimpanan() {
+        if (izinPenyimpananSiap()) {
+            toast("Izin penyimpanan sudah aktif")
+            perbaruiTombolIzin()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Izin penyimpanan")
+            .setMessage(
+                "SOSDL menyimpan hasil download ke folder Download/SOSDL supaya " +
+                    "gampang ditemukan di file manager dan galeri. Untuk itu aplikasi " +
+                    "butuh izin akses penyimpanan. Tanpa izin ini, download tidak " +
+                    "bisa tersimpan."
+            )
+            .setPositiveButton("Izinkan") { _, _ -> bukaPermintaanIzin() }
+            .setNegativeButton("Nanti saja") { _, _ ->
+                txtStatus.text =
+                    "Izin penyimpanan belum aktif. Ketuk tombol \"Izinkan akses " +
+                        "penyimpanan\" kapan pun kamu siap."
+            }
+            .show()
+    }
+
+    private fun bukaPermintaanIzin() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (_: Exception) {
+                    toast("Buka Pengaturan > Aplikasi > SOSDL > Izin, lalu aktifkan akses penyimpanan")
+                }
+            }
+        } else {
             ActivityCompat.requestPermissions(
                 this,
-                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                arrayOf(
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ),
                 1001
             )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001) {
+            perbaruiTombolIzin()
+            txtStatus.text = if (izinPenyimpananSiap()) {
+                "Izin penyimpanan aktif. Siap download."
+            } else {
+                "Izin penyimpanan ditolak, hasil download tidak bisa tersimpan. " +
+                    "Ketuk tombol \"Izinkan akses penyimpanan\" untuk mencoba lagi."
+            }
         }
     }
 
@@ -189,8 +277,21 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (!izinPenyimpananSiap()) {
+            txtStatus.text =
+                "Izin penyimpanan belum aktif, download belum bisa disimpan ke Download/SOSDL."
+            mintaIzinPenyimpanan()
+            return
+        }
+
         val folder = folderHasil
         if (!folder.exists()) folder.mkdirs()
+        if (!folder.isDirectory || !folder.canWrite()) {
+            txtStatus.text =
+                "Folder Download/SOSDL tidak bisa ditulis. Cek izin penyimpanan, lalu coba lagi."
+            perbaruiTombolIzin()
+            return
+        }
 
         val request = YoutubeDLRequest(link)
         request.addOption("--no-mtime")
