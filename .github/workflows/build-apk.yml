@@ -3,8 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ["v*"]
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,3 +36,14 @@ jobs:
         with:
           name: apk
           path: app/build/outputs/apk/**/*.apk
+      - name: Publish GitHub Release (khusus tag versi)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          cp "$APK" "SOSDL-${GITHUB_REF_NAME}.apk"
+          gh release create "$GITHUB_REF_NAME" "SOSDL-${GITHUB_REF_NAME}.apk" \
+            --title "SOSDL $GITHUB_REF_NAME" \
+            --notes "Downloader video/audio Android berbasis yt-dlp. Tempel link atau kirim lewat menu Share, pilih kualitas (terbaik/1080p/720p/480p/audio MP3/M4A), hasil tersimpan di Download/SOSDL. Ada tombol Update yt-dlp di dalam aplikasi. Video yang butuh login/cookies tidak bisa diunduh; gunakan hanya untuk konten yang berhak kamu unduh." \
+          || gh release upload "$GITHUB_REF_NAME" "SOSDL-${GITHUB_REF_NAME}.apk" --clobber
