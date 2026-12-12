@@ -16,7 +16,7 @@ android {
         applicationId = "online.gmblh.sosdl"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
+        versionCode = 4
         versionName = "1.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
