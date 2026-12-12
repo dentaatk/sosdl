@@ -35,10 +35,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newFixedThreadPool(3)
     private val mesinSiap = AtomicBoolean(false)
-    private val sedangDownload = AtomicBoolean(false)
-    private var processId: String? = null
+    private val jumlahDownload = java.util.concurrent.atomic.AtomicInteger(0)
+    private val processIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private lateinit var inputLink: TextInputEditText
     private lateinit var grupFormat: ChipGroup
@@ -83,6 +83,9 @@ class MainActivity : AppCompatActivity() {
         btnBatal.setOnClickListener { batalkanDownload() }
         btnUpdate.setOnClickListener { updateYtDlp() }
         btnIzin.setOnClickListener { mintaIzinPenyimpanan() }
+        findViewById<MaterialButton>(R.id.btnFolder).setOnClickListener {
+            startActivity(Intent(this, FolderActivity::class.java))
+        }
 
         terimaLinkDariIntent(intent)
         perbaruiTombolIzin()
@@ -267,8 +270,8 @@ class MainActivity : AppCompatActivity() {
             toast("Mesin yt-dlp masih disiapkan, tunggu sebentar")
             return
         }
-        if (sedangDownload.get()) {
-            toast("Download sebelumnya masih jalan")
+        if (jumlahDownload.get() >= 2) {
+            toast("Sudah 2 download jalan, tunggu satu selesai ya")
             return
         }
         val link = ekstrakLink(inputLink.text?.toString() ?: "")
@@ -297,6 +300,10 @@ class MainActivity : AppCompatActivity() {
         request.addOption("--no-mtime")
         request.addOption("--windows-filenames")
         request.addOption("--no-playlist")
+        request.addOption("--concurrent-fragments", "4")
+        request.addOption("--buffer-size", "1M")
+        request.addOption("--retries", "3")
+        request.addOption("--fragment-retries", "3")
         request.addOption("-o", File(folder, "%(title).150s.%(ext)s").absolutePath)
 
         when (grupFormat.checkedChipId) {
@@ -313,13 +320,14 @@ class MainActivity : AppCompatActivity() {
                 request.addOption("--merge-output-format", "mp4")
             }
             R.id.chipMp3 -> {
-                request.addOption("-f", "ba/b")
+                // Audio saja, jangan pernah ambil video. 128K = kecil.
+                request.addOption("-f", "ba[ext=m4a]/ba/bestaudio")
                 request.addOption("-x")
                 request.addOption("--audio-format", "mp3")
-                request.addOption("--audio-quality", "0")
+                request.addOption("--audio-quality", "128K")
             }
             R.id.chipM4a -> {
-                request.addOption("-f", "ba[ext=m4a]/ba/b")
+                request.addOption("-f", "ba[ext=m4a]/ba/bestaudio")
                 request.addOption("-x")
                 request.addOption("--audio-format", "m4a")
             }
@@ -329,9 +337,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val id = "sosdl-" + System.currentTimeMillis()
-        processId = id
-        sedangDownload.set(true)
+        val labelFormat = when (grupFormat.checkedChipId) {
+            R.id.chip1080 -> "Video 1080p"
+            R.id.chip720 -> "Video 720p"
+            R.id.chip480 -> "Video 480p"
+            R.id.chipMp3 -> "Audio MP3"
+            R.id.chipM4a -> "Audio M4A"
+            else -> "Video terbaik"
+        }
+        val sebelum = folder.listFiles()
+            ?.filter { it.isFile }
+            ?.associate { it.absolutePath to it.lastModified() }
+            .orEmpty()
+
+        val id = "sosdl-" + System.currentTimeMillis() + "-" + (0..9999).random()
+        processIds += id
+        jumlahDownload.incrementAndGet()
+        DownloadState.mulai(id, link, labelFormat)
         setUiDownload(true)
         txtStatus.text = "Menghubungi situs dan menyiapkan download…"
 
@@ -343,9 +365,21 @@ class MainActivity : AppCompatActivity() {
                             progress.isIndeterminate = false
                             progress.progress = persen.toInt().coerceIn(0, 100)
                         }
-                        txtStatus.text = formatProgres(persen, etaDetik, baris)
+                        DownloadState.perbarui(id, persen, formatProgres(persen, etaDetik, baris))
+                        txtStatus.text = formatProgres(persen, etaDetik, baris) +
+                            if (jumlahDownload.get() > 1) " · ${jumlahDownload.get()} download jalan" else ""
                     }
                 }
+                // Catat file baru/berubah ke riwayat persisten.
+                val sesudah = folder.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".part") }
+                    .orEmpty()
+                val baru = sesudah.filter {
+                    sebelum[it.absolutePath]?.let { lama -> it.lastModified() > lama } ?: true
+                }
+                (baru.ifEmpty {
+                    listOfNotNull(sesudah.maxByOrNull { it.lastModified() })
+                }).forEach { RiwayatStore.tambah(this, it, link) }
                 runOnUiThread {
                     txtStatus.text = "Selesai. File ada di folder Download/SOSDL."
                     toast("Download selesai")
@@ -361,9 +395,10 @@ class MainActivity : AppCompatActivity() {
                             "Video yang butuh login/cookies memang tidak bisa diunduh aplikasi ini."
                 }
             } finally {
-                sedangDownload.set(false)
-                processId = null
-                runOnUiThread { setUiDownload(false) }
+                DownloadState.selesai(id)
+                processIds -= id
+                val sisa = jumlahDownload.decrementAndGet()
+                runOnUiThread { setUiDownload(sisa > 0) }
             }
         }
     }
@@ -391,13 +426,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun batalkanDownload() {
-        val id = processId ?: return
+        if (processIds.isEmpty()) return
         txtStatus.text = "Membatalkan…"
-        Thread { YoutubeDL.destroyProcessById(id) }.start()
+        val ids = synchronized(processIds) { processIds.toList() }
+        Thread { ids.forEach { YoutubeDL.destroyProcessById(it) } }.start()
     }
 
     private fun setUiDownload(jalan: Boolean) {
-        btnDownload.isEnabled = !jalan && mesinSiap.get()
+        // Tombol tetap aktif: boleh antre sampai 2 download bersamaan.
+        btnDownload.isEnabled = mesinSiap.get()
         btnUpdate.isEnabled = !jalan && mesinSiap.get()
         btnBatal.visibility = if (jalan) View.VISIBLE else View.GONE
         progress.visibility = if (jalan) View.VISIBLE else View.GONE
@@ -408,7 +445,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateYtDlp() {
-        if (sedangDownload.get()) {
+        if (jumlahDownload.get() > 0) {
             toast("Tunggu download selesai dulu ya")
             return
         }
